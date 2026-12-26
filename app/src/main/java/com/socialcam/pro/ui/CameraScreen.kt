@@ -25,6 +25,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Cameraswitch
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.FlashOff
@@ -37,12 +38,15 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -61,6 +65,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.core.content.FileProvider
 import com.socialcam.pro.video.AudioMode
 import com.socialcam.pro.video.RecordingResult
+import com.socialcam.pro.video.SocialFilter
 import com.socialcam.pro.video.SocialVideoRecorder
 import com.socialcam.pro.video.VideoPreset
 import java.io.File
@@ -77,6 +82,9 @@ fun CameraScreen(recorder: SocialVideoRecorder) {
 
     var selectedPreset by remember { mutableStateOf(VideoPreset.REELS_30) }
     var selectedAudioMode by remember { mutableStateOf(AudioMode.STREET_AUPHONIC) }
+    var selectedFilter by remember { mutableStateOf(SocialFilter.IPHONE_ICE_CLEAN) }
+    var smoothStrength by remember { mutableFloatStateOf(SocialFilter.IPHONE_ICE_CLEAN.defaultSmooth) }
+    var showSkinSlider by remember { mutableStateOf(false) }
     var showGrid by remember { mutableStateOf(true) }
     var torchOn by remember { mutableStateOf(false) }
 
@@ -85,7 +93,7 @@ fun CameraScreen(recorder: SocialVideoRecorder) {
             .fillMaxSize()
             .background(Color(0xFF0A0A0C))
     ) {
-        // Live Camera2 Preview with automatic aspect-ratio transform
+        // Live GPU-filtered Camera2 Preview
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
@@ -96,7 +104,7 @@ fun CameraScreen(recorder: SocialVideoRecorder) {
                             width: Int,
                             height: Int
                         ) {
-                            recorder.updatePreviewTransform(this@apply, width, height)
+                            recorder.updatePreviewSize(width, height)
                             recorder.openCamera(this@apply)
                         }
 
@@ -105,7 +113,7 @@ fun CameraScreen(recorder: SocialVideoRecorder) {
                             width: Int,
                             height: Int
                         ) {
-                            recorder.updatePreviewTransform(this@apply, width, height)
+                            recorder.updatePreviewSize(width, height)
                         }
 
                         override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
@@ -118,7 +126,6 @@ fun CameraScreen(recorder: SocialVideoRecorder) {
             }
         )
 
-        // Optional Rule-of-Thirds Grid Overlay
         if (showGrid) {
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val lineColor = Color.White.copy(alpha = 0.22f)
@@ -130,7 +137,7 @@ fun CameraScreen(recorder: SocialVideoRecorder) {
             }
         }
 
-        // Top Gradient Scrim & Controls
+        // Top Scrim & Telemetry
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -176,7 +183,14 @@ fun CameraScreen(recorder: SocialVideoRecorder) {
                     }
                 }
 
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    IconButton(onClick = { showSkinSlider = !showSkinSlider }) {
+                        Icon(
+                            imageVector = Icons.Default.AutoAwesome,
+                            contentDescription = "Skin Smooth",
+                            tint = if (showSkinSlider) Color(0xFFF472B6) else Color.White
+                        )
+                    }
                     IconButton(onClick = { showGrid = !showGrid }) {
                         Icon(
                             imageVector = if (showGrid) Icons.Default.GridOn else Icons.Default.GridOff,
@@ -234,11 +248,58 @@ fun CameraScreen(recorder: SocialVideoRecorder) {
                 .fillMaxWidth()
                 .background(
                     Brush.verticalGradient(
-                        listOf(Color.Transparent, Color.Black.copy(alpha = 0.88f))
+                        listOf(Color.Transparent, Color.Black.copy(alpha = 0.90f))
                     )
                 )
-                .padding(horizontal = 14.dp, vertical = 18.dp)
+                .padding(horizontal = 14.dp, vertical = 16.dp)
         ) {
+            // Optional Live Skin Smoothing Slider
+            if (showSkinSlider) {
+                Surface(
+                    color = Color.Black.copy(alpha = 0.65f),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 8.dp)
+                        .border(1.dp, Color(0xFFF472B6).copy(alpha = 0.35f), RoundedCornerShape(12.dp))
+                ) {
+                    Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "تنعيم البشرة (Bilateral)",
+                                color = Color.White,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "${(smoothStrength * 100).toInt()}%",
+                                color = Color(0xFFF9A8D4),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        Slider(
+                            value = smoothStrength,
+                            onValueChange = {
+                                smoothStrength = it
+                                recorder.setSmoothStrength(it)
+                            },
+                            valueRange = 0f..1f,
+                            colors = SliderDefaults.colors(
+                                thumbColor = Color(0xFFF472B6),
+                                activeTrackColor = Color(0xFFF472B6),
+                                inactiveTrackColor = Color.White.copy(alpha = 0.2f)
+                            ),
+                            modifier = Modifier.height(26.dp)
+                        )
+                    }
+                }
+            }
+
+            // Live Audio DSP / Auphonic Telemetry Bar
             Surface(
                 color = Color.Black.copy(alpha = 0.6f),
                 shape = RoundedCornerShape(12.dp),
@@ -246,7 +307,7 @@ fun CameraScreen(recorder: SocialVideoRecorder) {
                     .fillMaxWidth()
                     .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(12.dp))
             ) {
-                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -278,7 +339,7 @@ fun CameraScreen(recorder: SocialVideoRecorder) {
                             fontSize = 11.sp
                         )
                     }
-                    Spacer(modifier = Modifier.height(6.dp))
+                    Spacer(modifier = Modifier.height(5.dp))
                     val levelFraction = ((telemetry.outputDb + 60f) / 60f).coerceIn(0f, 1f)
                     val meterColor = when {
                         telemetry.limiterActive || telemetry.outputDb > -2f -> Color(0xFFEF4444)
@@ -303,8 +364,59 @@ fun CameraScreen(recorder: SocialVideoRecorder) {
                 }
             }
 
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(8.dp))
 
+            // iPhone-Inspired TikTok Filter Selector Row
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                SocialFilter.entries.forEach { filter ->
+                    val selected = filter == selectedFilter
+                    val accent = Color(filter.accentHex)
+                    Surface(
+                        color = if (selected) accent.copy(alpha = 0.90f) else Color.White.copy(alpha = 0.11f),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .border(
+                                width = if (selected) 1.5.dp else 0.dp,
+                                color = if (selected) Color.White else Color.Transparent,
+                                shape = RoundedCornerShape(10.dp)
+                            )
+                            .clickable {
+                                selectedFilter = filter
+                                smoothStrength = filter.defaultSmooth
+                                recorder.setFilter(filter)
+                                recorder.setSmoothStrength(filter.defaultSmooth)
+                            }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(8.dp)
+                                    .clip(CircleShape)
+                                    .background(if (selected) Color.White else accent)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = filter.labelAr,
+                                color = Color.White,
+                                fontSize = 11.sp,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(7.dp))
+
+            // Audio Studio Mode Selector
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -314,7 +426,7 @@ fun CameraScreen(recorder: SocialVideoRecorder) {
                 AudioMode.entries.forEach { mode ->
                     val selected = mode == selectedAudioMode
                     Surface(
-                        color = if (selected) Color(0xFF0284C7) else Color.White.copy(alpha = 0.12f),
+                        color = if (selected) Color(0xFF0284C7) else Color.White.copy(alpha = 0.11f),
                         shape = RoundedCornerShape(10.dp),
                         modifier = Modifier.clickable {
                             selectedAudioMode = mode
@@ -326,14 +438,15 @@ fun CameraScreen(recorder: SocialVideoRecorder) {
                             color = Color.White,
                             fontSize = 11.sp,
                             fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
                         )
                     }
                 }
             }
 
-            Spacer(modifier = Modifier.height(8.dp))
+            Spacer(modifier = Modifier.height(7.dp))
 
+            // Video Social Preset Selector
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -355,14 +468,15 @@ fun CameraScreen(recorder: SocialVideoRecorder) {
                             color = if (isRecording && !selected) Color.Gray else Color.White,
                             fontSize = 11.sp,
                             fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp)
                         )
                     }
                 }
             }
 
-            Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(14.dp))
 
+            // Shutter & Flip Row
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceEvenly,
@@ -373,7 +487,7 @@ fun CameraScreen(recorder: SocialVideoRecorder) {
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
-                        .size(76.dp)
+                        .size(74.dp)
                         .clip(CircleShape)
                         .border(4.dp, Color.White, CircleShape)
                         .clickable {
@@ -382,7 +496,7 @@ fun CameraScreen(recorder: SocialVideoRecorder) {
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(if (isRecording) 30.dp else 60.dp)
+                            .size(if (isRecording) 28.dp else 58.dp)
                             .clip(if (isRecording) RoundedCornerShape(7.dp) else CircleShape)
                             .background(Color(0xFFEF4444))
                     )
@@ -409,6 +523,7 @@ fun CameraScreen(recorder: SocialVideoRecorder) {
     lastResult?.let { result ->
         RecordingDoneDialog(
             result = result,
+            filterName = selectedFilter.labelAr,
             onDismiss = { recorder.clearLastResult() },
             onShare = {
                 shareVideoFile(context, result.filePath)
@@ -420,6 +535,7 @@ fun CameraScreen(recorder: SocialVideoRecorder) {
 @Composable
 private fun RecordingDoneDialog(
     result: RecordingResult,
+    filterName: String,
     onDismiss: () -> Unit,
     onShare: () -> Unit
 ) {
@@ -452,6 +568,11 @@ private fun RecordingDoneDialog(
                 Text(
                     text = "الملف: ${result.fileName}",
                     color = Color(0xFFD1D5DB),
+                    fontSize = 12.sp
+                )
+                Text(
+                    text = "الفلتر: $filterName",
+                    color = Color(0xFFF9A8D4),
                     fontSize = 12.sp
                 )
                 Text(

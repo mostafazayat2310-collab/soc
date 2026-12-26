@@ -2,8 +2,6 @@ package com.socialcam.pro.video
 
 import android.annotation.SuppressLint
 import android.content.Context
-import android.graphics.Matrix
-import android.graphics.RectF
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
@@ -54,6 +52,7 @@ class SocialVideoRecorder(
 
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
     private val dspProcessor = AudioDspProcessor(SAMPLE_RATE.toDouble())
+    private val glRenderer = CameraGlRenderer()
 
     private var cameraThread: HandlerThread? = null
     private var cameraHandler: Handler? = null
@@ -61,6 +60,7 @@ class SocialVideoRecorder(
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
     private var previewSurface: Surface? = null
+    private var cameraInputSurface: Surface? = null
     private var textureView: TextureView? = null
 
     private var currentLensFacing: Int = CameraCharacteristics.LENS_FACING_BACK
@@ -70,6 +70,7 @@ class SocialVideoRecorder(
 
     private var currentPreset: VideoPreset = VideoPreset.REELS_30
     private var currentAudioMode: AudioMode = AudioMode.STREET_AUPHONIC
+    private var currentFilter: SocialFilter = SocialFilter.IPHONE_ICE_CLEAN
 
     // Encoding / Muxing state
     private val muxerLock = Any()
@@ -83,7 +84,7 @@ class SocialVideoRecorder(
     private var audioTrackIndex = -1
     private var muxerStarted = false
 
-    // Timestamp rebasing so audio and video always start cleanly at PTS = 0 (fixes HyperOS / MediaTek boot-clock offset)
+    // Timestamp rebasing so audio & video both start cleanly at PTS = 0
     private var firstVideoPtsUs = -1L
     private var lastWrittenVideoPtsUs = -1L
     private var firstAudioPtsUs = -1L
@@ -122,8 +123,8 @@ class SocialVideoRecorder(
         if (!isRecordingFlag) {
             currentPreset = preset
             _statusMessage.value = ""
-            if (cameraDevice != null && previewSurface != null) {
-                startPreviewSession()
+            if (cameraDevice != null && cameraInputSurface != null) {
+                applyCaptureSettings()
             }
         }
     }
@@ -131,6 +132,15 @@ class SocialVideoRecorder(
     fun setAudioMode(mode: AudioMode) {
         currentAudioMode = mode
         dspProcessor.setMode(mode)
+    }
+
+    fun setFilter(filter: SocialFilter) {
+        currentFilter = filter
+        glRenderer.setFilter(filter)
+    }
+
+    fun setSmoothStrength(strength: Float) {
+        glRenderer.setSmoothStrength(strength)
     }
 
     fun toggleTorch(): Boolean {
@@ -156,38 +166,8 @@ class SocialVideoRecorder(
         _lastResult.value = null
     }
 
-    /**
-     * Prevents stretched preview on tall displays such as Redmi Note 13 Pro+ (20:9 / 2712x1220).
-     * Applies center-crop scaling matrix matching the recorded 9:16 / 16:9 orientation.
-     */
-    fun updatePreviewTransform(view: TextureView, viewWidth: Int, viewHeight: Int) {
-        if (viewWidth <= 0 || viewHeight <= 0) return
-
-        // On portrait display with 90/270 sensor orientation, buffer height/width are swapped visually
-        val bufferW = if (sensorOrientation == 90 || sensorOrientation == 270) ENCODE_HEIGHT.toFloat() else ENCODE_WIDTH.toFloat()
-        val bufferH = if (sensorOrientation == 90 || sensorOrientation == 270) ENCODE_WIDTH.toFloat() else ENCODE_HEIGHT.toFloat()
-
-        val viewRect = RectF(0f, 0f, viewWidth.toFloat(), viewHeight.toFloat())
-        val bufferRect = RectF(0f, 0f, bufferW, bufferH)
-        val centerX = viewRect.centerX()
-        val centerY = viewRect.centerY()
-
-        val matrix = Matrix()
-        bufferRect.offset(centerX - bufferRect.centerX(), centerY - bufferRect.centerY())
-        matrix.setRectToRect(viewRect, bufferRect, Matrix.ScaleToFit.FILL)
-
-        // Center-crop so preview is never stretched
-        val scale = max(
-            viewHeight.toFloat() / bufferH,
-            viewWidth.toFloat() / bufferW
-        )
-        val scaleX = (bufferW * scale) / viewWidth.toFloat()
-        val scaleY = (bufferH * scale) / viewHeight.toFloat()
-
-        matrix.reset()
-        matrix.setScale(scaleX, scaleY, centerX, centerY)
-
-        view.post { view.setTransform(matrix) }
+    fun updatePreviewSize(width: Int, height: Int) {
+        glRenderer.updatePreviewSize(width, height)
     }
 
     fun startCameraThread() {
@@ -227,41 +207,46 @@ class SocialVideoRecorder(
         startCameraThread()
         if (cameraDevice != null) return
 
+        val st = view.surfaceTexture ?: return
         val id = findCameraId(currentLensFacing) ?: return
         currentCameraId = id
 
         val chars = cameraManager.getCameraCharacteristics(id)
         sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
-        updatePreviewTransform(view, view.width, view.height)
+        val isFront = currentLensFacing == CameraCharacteristics.LENS_FACING_FRONT
 
-        try {
-            cameraManager.openCamera(id, object : CameraDevice.StateCallback() {
-                override fun onOpened(camera: CameraDevice) {
-                    cameraDevice = camera
-                    val st = view.surfaceTexture
-                    if (st != null) {
-                        st.setDefaultBufferSize(ENCODE_WIDTH, ENCODE_HEIGHT)
-                        previewSurface?.release()
-                        previewSurface = Surface(st)
+        glRenderer.updateCameraInfo(ENCODE_WIDTH, ENCODE_HEIGHT, sensorOrientation, isFront)
+
+        previewSurface?.release()
+        val pSurface = Surface(st)
+        previewSurface = pSurface
+
+        // Start GL renderer first; once its OES input surface is ready, open Camera2
+        glRenderer.start(pSurface, view.width, view.height) { glInputSurface ->
+            cameraInputSurface = glInputSurface
+            try {
+                cameraManager.openCamera(id, object : CameraDevice.StateCallback() {
+                    override fun onOpened(camera: CameraDevice) {
+                        cameraDevice = camera
                         startPreviewSession()
+                        startAudioMonitorLoop()
                     }
-                    startAudioMonitorLoop()
-                }
 
-                override fun onDisconnected(camera: CameraDevice) {
-                    camera.close()
-                    cameraDevice = null
-                }
+                    override fun onDisconnected(camera: CameraDevice) {
+                        camera.close()
+                        cameraDevice = null
+                    }
 
-                override fun onError(camera: CameraDevice, error: Int) {
-                    camera.close()
-                    cameraDevice = null
-                    _statusMessage.value = "تعذر فتح الكاميرا (كود $error)"
-                }
-            }, cameraHandler)
-        } catch (e: Exception) {
-            Log.e(TAG, "openCamera error", e)
-            _statusMessage.value = "خطأ في تشغيل الكاميرا: ${e.message}"
+                    override fun onError(camera: CameraDevice, error: Int) {
+                        camera.close()
+                        cameraDevice = null
+                        _statusMessage.value = "تعذر فتح الكاميرا (كود $error)"
+                    }
+                }, cameraHandler)
+            } catch (e: Exception) {
+                Log.e(TAG, "openCamera error", e)
+                _statusMessage.value = "خطأ في تشغيل الكاميرا: ${e.message}"
+            }
         }
     }
 
@@ -277,12 +262,13 @@ class SocialVideoRecorder(
 
     private fun startPreviewSession() {
         val device = cameraDevice ?: return
-        val pSurface = previewSurface ?: return
+        val glSurface = cameraInputSurface ?: return
         try {
             captureSession?.close()
             captureSession = null
 
-            val targets = listOf(pSurface)
+            // Camera2 outputs exclusively into the GL shader SurfaceTexture (dual-output to Preview + MediaCodec)
+            val targets = listOf(glSurface)
             @Suppress("DEPRECATION")
             device.createCaptureSession(targets, object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(session: CameraCaptureSession) {
@@ -302,22 +288,13 @@ class SocialVideoRecorder(
     private fun applyCaptureSettings() {
         val device = cameraDevice ?: return
         val session = captureSession ?: return
-        val pSurface = previewSurface ?: return
+        val glSurface = cameraInputSurface ?: return
         val id = currentCameraId ?: return
 
         try {
             val chars = cameraManager.getCameraCharacteristics(id)
-            val template = if (isRecordingFlag) {
-                CameraDevice.TEMPLATE_RECORD
-            } else {
-                CameraDevice.TEMPLATE_PREVIEW
-            }
-
-            val builder = device.createCaptureRequest(template).apply {
-                addTarget(pSurface)
-                if (isRecordingFlag) {
-                    videoInputSurface?.let { addTarget(it) }
-                }
+            val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                addTarget(glSurface)
                 set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
                 set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
                 set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
@@ -339,7 +316,7 @@ class SocialVideoRecorder(
                     set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON)
                 }
 
-                // Disable aggressive edge over-sharpening that turns blocky after social compression
+                // Avoid aggressive edge over-sharpening that turns blocky after social media compression
                 val edgeModes = chars.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)
                 if (edgeModes?.contains(CaptureRequest.EDGE_MODE_FAST) == true) {
                     set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST)
@@ -349,7 +326,6 @@ class SocialVideoRecorder(
                     set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST)
                 }
 
-                // Torch / Flash
                 if (torchEnabled && currentLensFacing == CameraCharacteristics.LENS_FACING_BACK) {
                     set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_TORCH)
                 } else {
@@ -366,10 +342,8 @@ class SocialVideoRecorder(
         val ranges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
             ?: return Range(30, 30)
 
-        // Exact locked CFR match first (e.g. [30, 30] or [60, 60])
         ranges.firstOrNull { it.lower == targetFps && it.upper == targetFps }?.let { return it }
 
-        // If 60fps isn't offered as locked CFR on this lens, notify & fall back to locked 30fps cleanly
         if (targetFps == 60) {
             ranges.firstOrNull { it.lower == 30 && it.upper == 30 }?.let {
                 _statusMessage.value = "العدسة دي بتدعم 30fps ثابت فقط في الوضع القياسي"
@@ -377,7 +351,6 @@ class SocialVideoRecorder(
             }
         }
 
-        // Highest lower bound matching target upper
         ranges.filter { it.upper == targetFps }.maxByOrNull { it.lower }?.let { return it }
         return ranges.firstOrNull { it.upper == 30 } ?: ranges.first()
     }
@@ -422,24 +395,23 @@ class SocialVideoRecorder(
             )
         }
 
-        try {
+        return try {
             encoder.configure(videoFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            return encoder
+            encoder
         } catch (e: Exception) {
-            Log.w(TAG, "High profile configure failed, recreating with safe baseline profile", e)
+            Log.w(TAG, "High profile configure failed, falling back to Baseline", e)
             encoder.release()
             val safeEncoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
             videoFormat.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
             videoFormat.setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel4)
             safeEncoder.configure(videoFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            return safeEncoder
+            safeEncoder
         }
     }
 
     fun startRecording() {
         if (isRecordingFlag) return
-        val device = cameraDevice ?: return
-        val pSurface = previewSurface ?: return
+        if (cameraDevice == null) return
 
         try {
             _statusMessage.value = ""
@@ -457,7 +429,6 @@ class SocialVideoRecorder(
             videoEncoder = vEncoder
             videoInputSurface = vSurface
 
-            // Configure AAC-LC 48kHz 192kbps Audio Encoder
             val audioFormat = MediaFormat.createAudioFormat(
                 MediaFormat.MIMETYPE_AUDIO_AAC,
                 SAMPLE_RATE,
@@ -490,6 +461,7 @@ class SocialVideoRecorder(
                 firstAudioPtsUs = -1L
                 lastWrittenAudioPtsUs = -1L
                 audioSamplesEncoded = 0L
+                Unit
             }
 
             synchronized(audioEncoderLock) {
@@ -501,23 +473,9 @@ class SocialVideoRecorder(
             _isRecording.value = true
             _elapsedSec.value = 0L
 
-            captureSession?.close()
-            captureSession = null
-
-            val targets = listOf(pSurface, vSurface)
-            @Suppress("DEPRECATION")
-            device.createCaptureSession(targets, object : CameraCaptureSession.StateCallback() {
-                override fun onConfigured(session: CameraCaptureSession) {
-                    captureSession = session
-                    applyCaptureSettings()
-                    startVideoDrainThread()
-                }
-
-                override fun onConfigureFailed(session: CameraCaptureSession) {
-                    _statusMessage.value = "فشل بدء جلسة التسجيل"
-                    stopRecording()
-                }
-            }, cameraHandler)
+            // Attach encoder surface directly to the running GL renderer (zero flicker, no session restart!)
+            glRenderer.attachEncoderSurface(vSurface, ENCODE_WIDTH, ENCODE_HEIGHT)
+            startVideoDrainThread()
         } catch (e: Exception) {
             Log.e(TAG, "startRecording error", e)
             _statusMessage.value = "تعذر بدء التسجيل: ${e.message}"
@@ -571,6 +529,7 @@ class SocialVideoRecorder(
                             muxerStarted = true
                         }
                     }
+                    Unit
                 }
             } else if (status >= 0) {
                 val encodedData = encoder.getOutputBuffer(status)
@@ -579,7 +538,6 @@ class SocialVideoRecorder(
                         if (muxerStarted && bufferInfo.size > 0) {
                             val trackIdx = if (isVideo) videoTrackIndex else audioTrackIndex
                             if (trackIdx != -1) {
-                                // Rebase presentationTimeUs to start at 0 cleanly for both tracks
                                 val rawPts = bufferInfo.presentationTimeUs
                                 val normalizedPts = if (isVideo) {
                                     if (firstVideoPtsUs < 0L) firstVideoPtsUs = rawPts
@@ -609,6 +567,7 @@ class SocialVideoRecorder(
                                 }
                             }
                         }
+                        Unit
                     }
                 }
                 encoder.releaseOutputBuffer(status, false)
@@ -643,7 +602,7 @@ class SocialVideoRecorder(
                     }
                 }
             } catch (e: Exception) {
-                Log.w(TAG, "Hardware NS unavailable on this ROM", e)
+                Log.w(TAG, "Hardware NS unavailable", e)
             }
             try {
                 if (AcousticEchoCanceler.isAvailable()) {
@@ -652,7 +611,7 @@ class SocialVideoRecorder(
                     }
                 }
             } catch (e: Exception) {
-                Log.w(TAG, "Hardware AEC unavailable on this ROM", e)
+                Log.w(TAG, "Hardware AEC unavailable", e)
             }
 
             audioRecord = recorder
@@ -673,11 +632,9 @@ class SocialVideoRecorder(
                         hardwareNs?.enabled = currentAudioMode.useNoiseReduction
                     } catch (_: Exception) {}
 
-                    // Run real-time DSP (Street/Home isolation + Auphonic -16 LUFS)
                     val telemetry = dspProcessor.processPcm16(pcmShort, read)
                     _audioTelemetry.value = telemetry
 
-                    // Push processed PCM into AAC hardware encoder safely under lock
                     if (isRecordingFlag) {
                         synchronized(audioEncoderLock) {
                             val aEnc = audioEncoder
@@ -703,6 +660,7 @@ class SocialVideoRecorder(
                                 }
                                 drainEncoder(aEnc, outInfo, isVideo = false, endOfStream = false)
                             }
+                            Unit
                         }
                     }
                 }
@@ -739,12 +697,14 @@ class SocialVideoRecorder(
         isRecordingFlag = false
         _isRecording.value = false
 
+        // Detach encoder surface cleanly from GL renderer before releasing encoder
+        glRenderer.detachEncoderSurface()
+
         try {
             videoDrainThread?.join(2000)
         } catch (_: InterruptedException) {}
         videoDrainThread = null
 
-        // Detach audio encoder under lock, send clean EOS flag, drain & release (prevents race condition)
         val aEncToRelease: MediaCodec?
         synchronized(audioEncoderLock) {
             aEncToRelease = audioEncoder
@@ -766,7 +726,6 @@ class SocialVideoRecorder(
             } catch (_: Exception) {}
         }
 
-        // Release video encoder
         try {
             videoEncoder?.stop()
             videoEncoder?.release()
@@ -776,7 +735,6 @@ class SocialVideoRecorder(
         videoInputSurface?.release()
         videoInputSurface = null
 
-        // Stop & close muxer
         synchronized(muxerLock) {
             try {
                 if (muxerStarted) {
@@ -797,7 +755,6 @@ class SocialVideoRecorder(
             Unit
         }
 
-        // Publish result & scan into Android Gallery
         val file = activeOutputFile
         if (file != null && file.exists() && file.length() > 10_000L) {
             MediaScannerConnection.scanFile(
@@ -817,11 +774,6 @@ class SocialVideoRecorder(
                 audioMode = currentAudioMode
             )
         }
-
-        // Restore smooth preview
-        if (cameraDevice != null && previewSurface != null) {
-            startPreviewSession()
-        }
     }
 
     private fun closeCamera() {
@@ -837,6 +789,9 @@ class SocialVideoRecorder(
             cameraDevice?.close()
         } catch (_: Exception) {}
         cameraDevice = null
+
+        glRenderer.stop()
+        cameraInputSurface = null
 
         previewSurface?.release()
         previewSurface = null
