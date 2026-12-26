@@ -782,6 +782,7 @@ class SocialVideoRecorder(
                 if (muxerStarted) {
                     mediaMuxer?.stop()
                 }
+                Unit
             } catch (e: Exception) {
                 Log.w(TAG, "muxer stop error", e)
             } finally {
@@ -793,6 +794,7 @@ class SocialVideoRecorder(
                 videoTrackIndex = -1
                 audioTrackIndex = -1
             }
+            Unit
         }
 
         // Publish result & scan into Android Gallery
